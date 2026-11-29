@@ -1,0 +1,16 @@
+FINAL HELD-OUT TEST RESULTS — EfficientNetB0 (300 x 300), split_v3 (group-based, leakage-checked)
+Test images: 483
+
+                     precision  recall  f1-score  support
+Blast                    0.906   0.975     0.939      119
+Narrow Brown Spot        0.919   0.770     0.838       74
+Normal Leaf              0.948   0.940     0.944      116
+Sheath Blight            0.940   0.982     0.960      111
+Tungro                   1.000   0.984     0.992       63
+
+accuracy                                   0.9379     483
+macro avg                                  0.9347     483
+
+5-FOLD GROUP CROSS-VALIDATION (same architecture)
+fold accuracies: 0.9352, 0.9256, 0.9184, 0.9295, 0.9384
+mean accuracy: 0.9294 (std 0.0079) | mean macro F1: 0.9264

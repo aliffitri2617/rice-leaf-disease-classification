@@ -1,0 +1,25 @@
+# Dataset and generated data (not redistributed)
+data/
+data_6class/
+*.zip
+*.npy
+
+# Model weights
+*.keras
+*.h5
+*.pt
+*.pth
+!models/bd5_effb0_300_best.keras
+
+# Environments and caches
+*env/
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+runs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/

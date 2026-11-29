@@ -1,0 +1,14 @@
+{
+  "fold": 4,
+  "n_val": 406,
+  "purged": 73,
+  "acc": 0.9384236453201971,
+  "macro_f1": 0.9360351592567543,
+  "recall": {
+    "Blast": 0.906,
+    "Narrow_Brown_Spot": 0.8,
+    "Normal_Leaf": 0.989,
+    "Sheath_Blight": 0.988,
+    "Tungro": 0.984
+  }
+}
