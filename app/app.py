@@ -61,6 +61,11 @@ MIN_PLANT_RATIO = 0.008      # leaf-coloured pixel share below this -> not a lea
 GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
+# --- Sample gallery & lesion scan ---------------------------------------
+SAMPLES_DIR = ROOT / "app" / "samples"          # one held-out test image per class
+SCAN_MIN_SIDE = 500           # photos smaller than this are already "close-ups" -> no tile scan
+SCAN_MAX_TILES = 16
+
 DISEASE_INFO = {
     "Blast": {"icon": "🔥", "color": "#ff5d6c", "type": "Fungal", "severity": 3,
               "pathogen": "Magnaporthe oryzae",
@@ -276,6 +281,85 @@ def leaf_check(model, img, x):
 
 
 # =====================================================================
+# Crop tool + high-resolution lesion scan
+# =====================================================================
+def crop_box(W, H, size_pct, x_pct, y_pct):
+    side = max(32, int(min(W, H) * size_pct / 100))
+    left = int((W - side) * x_pct / 100)
+    top = int((H - side) * y_pct / 100)
+    return left, top, side
+
+
+def box_to_sliders(W, H, left, top, side):
+    size = max(15, min(100, round(side / min(W, H) * 100)))
+    side = int(min(W, H) * size / 100)
+    x = round(left / (W - side) * 100) if W > side else 50
+    y = round(top / (H - side) * 100) if H > side else 50
+    return size, max(0, min(100, x)), max(0, min(100, y))
+
+
+def crop_preview(img, box):
+    left, top, side = box
+    prev = img.copy()
+    prev.thumbnail((700, 700))
+    k = prev.width / img.width
+    from PIL import ImageDraw, ImageEnhance
+    hole = Image.new("L", prev.size, 255)
+    ImageDraw.Draw(hole).rectangle([left * k, top * k, (left + side) * k, (top + side) * k], fill=0)
+    prev = Image.composite(ImageEnhance.Brightness(prev).enhance(0.35), prev, hole)
+    ImageDraw.Draw(prev).rectangle([left * k, top * k, (left + side) * k, (top + side) * k],
+                                   outline=(62, 240, 138), width=4)
+    return prev
+
+
+def tile_grid(w, h):
+    s = int(min(w, h) / 2)
+    stride = max(1, s // 2)
+    xs = sorted(set(list(range(0, w - s + 1, stride)) + [w - s]))     # last tile touches the edge
+    ys = sorted(set(list(range(0, h - s + 1, stride)) + [h - s]))
+    tiles = [(x, y, s) for y in ys for x in xs]
+    if len(tiles) > SCAN_MAX_TILES:                      # very tall/wide photo -> coarser grid
+        step = len(tiles) / SCAN_MAX_TILES
+        tiles = [tiles[int(i * step)] for i in range(SCAN_MAX_TILES)]
+    return tiles
+
+
+def lesion_scan(model, img, normal_idx):
+    """Classify overlapping high-res tiles. Small lesions stay visible because each tile
+    is resized to the model input on its own instead of shrinking the whole photo."""
+    w, h = img.size
+    if min(w, h) < SCAN_MIN_SIDE:
+        return None
+    tiles = tile_grid(w, h)
+    batch = np.stack([prepare_image(img.crop((x, y, x + s, y + s)))[0] for x, y, s in tiles])
+    out = model(batch, training=False).numpy()
+    if out.min() < 0 or abs(out[0].sum() - 1) > 1e-3:
+        out = tf.nn.softmax(out).numpy()
+    res = []
+    for (x, y, s), p in zip(tiles, out):
+        dis = 1 - float(p[normal_idx]) if normal_idx is not None else float(p.max())
+        res.append({"box": (x, y, s), "probs": p, "disease": dis, "cls": int(np.argmax(p))})
+    return res
+
+
+def scan_overlay(img, res, best):
+    from PIL import ImageDraw
+    prev = img.copy()
+    prev.thumbnail((900, 900))
+    k = prev.width / img.width
+    heat = np.zeros((prev.height, prev.width), np.float32)
+    for r in res:
+        x, y, s = (int(v * k) for v in r["box"])
+        heat[y:y + s, x:x + s] = np.maximum(heat[y:y + s, x:x + s], r["disease"])
+    rgb = np.uint8(cm.RdYlGn_r(heat)[..., :3] * 255)
+    blend = Image.fromarray(np.uint8(0.6 * np.asarray(prev, np.float32) + 0.4 * rgb))
+    d = ImageDraw.Draw(blend)
+    x, y, s = (int(v * k) for v in best["box"])
+    d.rectangle([x, y, x + s, y + s], outline=(255, 255, 255), width=5)
+    return blend
+
+
+# =====================================================================
 # Ask PadiScan — LLM assistant (Groq, OpenAI-compatible API)
 # =====================================================================
 def groq_key():
@@ -438,6 +522,10 @@ p{color:#b6cbbf;font-size:17px;max-width:620px;line-height:1.55}
 .core{position:absolute;inset:48px;border-radius:50%;display:grid;place-items:center;font-size:58px;
   background:radial-gradient(circle,rgba(62,240,138,.25),rgba(62,240,138,.02));box-shadow:0 0 60px rgba(62,240,138,.35)}
 @keyframes spin{to{transform:rotate(360deg)}}
+@media (max-width:760px){
+  .hero{height:auto;min-height:300px}.content{padding:26px 22px}
+  h1{font-size:40px}p{font-size:15px}.leaf{display:none}.badges{flex-wrap:wrap}
+}
 </style>
 <div class="hero">
   <canvas id="c"></canvas><div class="orb"></div><div class="orb orb2"></div>
@@ -531,7 +619,13 @@ h1{font-family:'Space Grotesk',Inter,system-ui,sans-serif;font-size:44px;line-he
 .act .n{flex:0 0 30px;height:30px;border-radius:10px;display:grid;place-items:center;font:700 14px 'Space Grotesk',Inter,system-ui,sans-serif;
   color:#04110a;background:var(--c);box-shadow:0 0 16px -2px var(--c)}
 .act .t{font-size:14px;color:#dbe9e1;padding-top:5px}
-.kv{font-size:13.5px;color:#8aa096;margin:10px 0;line-height:1.5}.kv b{display:block;color:#fff;font-size:12px;letter-spacing:.14em;margin-bottom:3px}
+.kv{font-size:13.5px;color:#8aa096;margin:10px 0;line-height:1.5}
+@media (max-width:760px){
+  .wrap,.lower{grid-template-columns:1fr;gap:14px}.lower{margin-top:14px}
+  .card{padding:16px;border-radius:20px}
+  h1{font-size:32px;min-height:38px}.caret{height:28px}
+  .mid{grid-template-columns:1fr;justify-items:center}.bars{width:100%}
+}.kv b{display:block;color:#fff;font-size:12px;letter-spacing:.14em;margin-bottom:3px}
 </style>
 
 <div class="wrap">
@@ -611,6 +705,14 @@ SEG_HTML = """<div class="seg"><button class="on">Original</button><button>AI at
 <div class="legend"><span>low</span><div class="bar"></div><span>high focus</span></div>"""
 
 
+def is_mobile():
+    try:
+        ua = st.context.headers.get("User-Agent", "")
+    except Exception:
+        ua = ""
+    return any(k in ua for k in ("Mobi", "Android", "iPhone"))
+
+
 def render_result(name, conf, probs, order, class_names, imgs, latency, alert_html, has_cam):
     info = DISEASE_INFO.get(name, {"icon": "", "color": "#3ef08a", "type": "—", "severity": 0,
                                    "pathogen": "—", "symptoms": "—", "action": []})
@@ -628,7 +730,7 @@ def render_result(name, conf, probs, order, class_names, imgs, latency, alert_ht
             .replace("__SEVC__", sev_col).replace("__SEV__", sev_txt)
             .replace("__PATH__", info["pathogen"]).replace("__SYMP__", info["symptoms"])
             .replace("__ALERT__", alert_html).replace("__DATA__", json.dumps(data)))
-    components.html(html, height=1000, scrolling=False)
+    components.html(html, height=1880 if is_mobile() else 1000, scrolling=False)
 
 
 # =====================================================================
@@ -663,10 +765,12 @@ with st.sidebar:
                     f'{DISEASE_INFO.get(n, {}).get("icon", "")} {n}</div>', unsafe_allow_html=True)
     with st.expander("⚙️  Settings"):
         show_cam = st.toggle("Explainable AI (Grad-CAM)", value=True)
+        scan_on = st.toggle("Lesion scan (high-res tiles)", value=True,
+                            help="Checks small regions of big photos so tiny lesions are not lost.")
         threshold = st.slider("Low-confidence threshold", 0.30, 0.95, LOW_CONF_THRESHOLD, 0.05)
-    st.caption("📸 One leaf per photo · fill the frame · natural light")
+    st.caption("📸 Best: pick one leaf, lay it on white paper, fill the frame, natural light")
 
-components.html(HERO.replace("__APP__", APP_NAME).replace("__N__", str(len(class_names))), height=310)
+components.html(HERO.replace("__APP__", APP_NAME).replace("__N__", str(len(class_names))), height=410 if is_mobile() else 310)
 
 
 def stat_tiles():
@@ -684,7 +788,7 @@ def stat_tiles():
 # =====================================================================
 if page.endswith("Diagnose"):
     tab_up, tab_cam = st.tabs(["📁  Upload photo", "📷  Live camera"])
-    image, fname = None, None
+    image, fname, raw = None, None, None
     with tab_up:
         f = st.file_uploader("Drop a rice leaf image", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
         if f:
@@ -693,6 +797,28 @@ if page.endswith("Diagnose"):
         shot = st.camera_input("Capture", label_visibility="collapsed")
         if shot:
             image, fname, raw = Image.open(shot), "camera.jpg", shot.getvalue()
+
+    # ---------- sample gallery (used when nothing is uploaded) ----------
+    samples = sorted(SAMPLES_DIR.glob("*.jpg")) if SAMPLES_DIR.exists() else []
+    if image is None and st.session_state.get("sample"):
+        sp = Path(st.session_state.sample)
+        if sp.exists():
+            raw = sp.read_bytes()
+            image, fname = Image.open(io.BytesIO(raw)), sp.name
+    if samples and image is None:
+        st.markdown('<div class="sec" style="margin-top:.8rem">No photo? Try a sample leaf</div>',
+                    unsafe_allow_html=True)
+        cols = st.columns(len(samples))
+        for c, sp in zip(cols, samples):
+            c.image(str(sp), use_container_width=True)
+            if c.button(sp.stem.replace("_", " "), key=f"s_{sp.stem}", use_container_width=True):
+                st.session_state.sample = str(sp)
+                st.rerun()
+        st.caption("Samples are held-out test images from the RiceLeafBD dataset (CC BY 4.0).")
+    elif st.session_state.get("sample") and fname == Path(st.session_state.sample).name:
+        if st.button("✕  Clear sample"):
+            st.session_state.sample = None
+            st.rerun()
 
     if image is None:
         st.markdown("""<div class="feat">
@@ -706,7 +832,32 @@ if page.endswith("Diagnose"):
         stat_tiles()
         st.stop()
 
-    key = hashlib.md5(raw).hexdigest()
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    full_image = image
+
+    # ---------- crop tool ----------
+    file_id = hashlib.md5(raw).hexdigest()
+    if st.session_state.get("crop_file") != file_id:          # new photo -> reset crop
+        st.session_state.update(crop_file=file_id, crop_on=False, crop_size=60, crop_x=50, crop_y=50)
+    W, H = full_image.size
+    with st.expander("✂️  Crop to one leaf  —  improves accuracy on field photos",
+                     expanded=st.session_state.crop_on):
+        st.toggle("Analyse only the selected area", key="crop_on")
+        c1, c2 = st.columns([1, 1.3])
+        with c2:
+            st.slider("Zoom (box size %)", 15, 100, key="crop_size")
+            st.slider("Left ↔ right", 0, 100, key="crop_x")
+            st.slider("Top ↕ bottom", 0, 100, key="crop_y")
+            st.caption("Tip: put the box on the leaf with the lesion. The model was trained on single "
+                       "leaves on a plain background.")
+        box = crop_box(W, H, st.session_state.crop_size, st.session_state.crop_x, st.session_state.crop_y)
+        c1.image(crop_preview(full_image, box), use_container_width=True)
+    if st.session_state.crop_on:
+        l_, t_, s_ = box
+        image = full_image.crop((l_, t_, l_ + s_, t_ + s_))
+        fname = f"{fname} (cropped)"
+
+    key = hashlib.md5(raw + repr((st.session_state.crop_on, box)).encode()).hexdigest()
     x = prepare_image(image)
 
     # ---------- guard: is this actually a rice leaf? ----------
@@ -733,7 +884,8 @@ if page.endswith("Diagnose"):
         st.stop()
 
     # ---------- run the model once per image (chat reruns reuse this) ----------
-    if st.session_state.get("scan", {}).get("key") != key or st.session_state.scan.get("cam_on") != show_cam:
+    sc_prev = st.session_state.get("scan", {})
+    if sc_prev.get("key") != key or sc_prev.get("cam_on") != show_cam or sc_prev.get("scan_on") != scan_on:
         with st.status("Running AI diagnosis…", expanded=True) as status:
             st.write("🧼 Pre-processing image…")
             st.write("🌾 Verifying it is a rice leaf…")
@@ -747,13 +899,19 @@ if page.endswith("Diagnose"):
             if show_cam:
                 st.write("🔥 Generating Grad-CAM explanation…")
                 cam = make_gradcam(model, x, i1)
+            tiles = None
+            if scan_on and min(image.size) >= SCAN_MIN_SIDE:
+                st.write("🔍 Lesion scan: checking high-resolution regions…")
+                normal_idx = class_names.index("Normal Leaf") if "Normal Leaf" in class_names else None
+                tiles = lesion_scan(model, image, normal_idx)
             status.update(label=f"Diagnosis complete — {class_names[i1]}", state="complete", expanded=False)
         if cam is not None:
             base, over, heat = heat_layers(image, cam)
         else:
             base = ImageOps.exif_transpose(image).convert("RGB").resize((520, 520))
             over = heat = base
-        st.session_state.scan = {"key": key, "cam_on": show_cam, "probs": probs, "order": order,
+        st.session_state.scan = {"key": key, "cam_on": show_cam, "scan_on": scan_on, "tiles": tiles,
+                                 "probs": probs, "order": order,
                                  "latency": latency, "has_cam": cam is not None,
                                  "imgs": (base, over, heat), "uris": [to_uri(base), to_uri(over), to_uri(heat)]}
         st.session_state.chat = []          # new leaf -> fresh conversation
@@ -795,6 +953,41 @@ if page.endswith("Diagnose"):
     if len(st.session_state.history) > 1:
         with c3.popover("🕘  Recent scans", use_container_width=True):
             st.dataframe(pd.DataFrame(st.session_state.history), hide_index=True)
+
+    # ---------- Lesion scan result ----------
+    tiles = sc.get("tiles")
+    if tiles:
+        best = max(tiles, key=lambda r: r["disease"])
+        bname, bconf = class_names[best["cls"]], float(best["probs"][best["cls"]])
+        n_hot = sum(r["disease"] >= 0.6 for r in tiles)
+        st.markdown('<div class="sec" style="margin-top:1.4rem">🔍 Lesion scan · high-resolution regions</div>',
+                    unsafe_allow_html=True)
+        l, r = st.columns([1.2, 1], gap="large")
+        l.image(scan_overlay(image, tiles, best), use_container_width=True,
+                caption=f"{len(tiles)} regions checked · red = likely diseased · white box = most suspicious")
+        with r:
+            if best["disease"] < 0.5:
+                st.markdown('<div class="note">🌿 No region looks clearly diseased. The leaves in this photo '
+                            'appear mostly healthy.</div>', unsafe_allow_html=True)
+            else:
+                agree = "matches" if bname == name else "differs from"
+                st.markdown(f"""<div class="glass"><div class="sec">Most suspicious region</div>
+                  <div style="font-family:'Space Grotesk',Inter,sans-serif;font-size:1.7rem;font-weight:700;color:#fff">
+                  {DISEASE_INFO.get(bname, {}).get('icon', '')} {bname}</div>
+                  <div class="kv">{bconf*100:.1f}% in this region · {n_hot} of {len(tiles)} regions look diseased</div>
+                  <div class="kv">This {agree} the whole-photo result (<b>{name}</b>).</div></div>""",
+                            unsafe_allow_html=True)
+                if bname != name:
+                    st.markdown('<div class="alert">🔎 The close-up view disagrees with the whole photo. '
+                                'Zoom into that region for a more reliable diagnosis.</div>',
+                                unsafe_allow_html=True)
+
+                def zoom_to_best(b=best["box"], off=(box[0], box[1]) if st.session_state.crop_on else (0, 0)):
+                    bx, by, bs = b
+                    sz, xx, yy = box_to_sliders(W, H, off[0] + bx, off[1] + by, bs)
+                    st.session_state.update(crop_on=True, crop_size=sz, crop_x=xx, crop_y=yy)
+
+                st.button("🎯  Zoom into this region", on_click=zoom_to_best, use_container_width=True)
 
     # ---------- Ask PadiScan (LLM assistant) ----------
     @st.fragment

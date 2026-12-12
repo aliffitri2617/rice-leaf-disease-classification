@@ -43,6 +43,9 @@ The cross-validation result agrees closely with the test result (spread across f
   (leaf-colour check + distance from the model's training features)
 - **Ask PadiScan**: an LLM assistant (Groq API) that knows the scan result and answers follow-up questions
   in English or Bahasa Melayu
+- **Crop tool**: select one leaf in a busy field photo before analysis
+- **Lesion scan**: big photos are checked in overlapping high-resolution tiles so tiny lesions are not lost; one tap zooms into the most suspicious region
+- **Sample gallery**: one held-out test image per class to try the app instantly
 - **Field scan**: batch analysis of many leaves with an infection summary and CSV export
 
 ```bash
