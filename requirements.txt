@@ -1,8 +1,8 @@
-tensorflow-cpu>=2.16
+tensorflow-cpu==2.22.0
 numpy
 pandas
 matplotlib
 pillow
-streamlit>=1.40
+streamlit==1.68.0
 altair
 requests

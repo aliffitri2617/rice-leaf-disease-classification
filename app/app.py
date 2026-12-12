@@ -13,6 +13,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 import base64
+import gc
 import hashlib
 import io
 import json
@@ -65,6 +66,7 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 SAMPLES_DIR = ROOT / "app" / "samples"          # one held-out test image per class
 SCAN_MIN_SIDE = 500           # photos smaller than this are already "close-ups" -> no tile scan
 SCAN_MAX_TILES = 16
+MAX_SIDE = 1600               # uploads are downsized to this (lesion scan still sees fine detail)
 
 DISEASE_INFO = {
     "Blast": {"icon": "🔥", "color": "#ff5d6c", "type": "Fungal", "severity": 3,
@@ -331,8 +333,11 @@ def lesion_scan(model, img, normal_idx):
     if min(w, h) < SCAN_MIN_SIDE:
         return None
     tiles = tile_grid(w, h)
-    batch = np.stack([prepare_image(img.crop((x, y, x + s, y + s)))[0] for x, y, s in tiles])
-    out = model(batch, training=False).numpy()
+    outs = []
+    for i in range(0, len(tiles), 4):                  # 4 tiles at a time -> small memory peak
+        batch = np.stack([prepare_image(img.crop((x, y, x + s, y + s)))[0] for x, y, s in tiles[i:i + 4]])
+        outs.append(model(batch, training=False).numpy())
+    out = np.concatenate(outs)
     if out.min() < 0 or abs(out[0].sum() - 1) > 1e-3:
         out = tf.nn.softmax(out).numpy()
     res = []
@@ -833,6 +838,7 @@ if page.endswith("Diagnose"):
         st.stop()
 
     image = ImageOps.exif_transpose(image).convert("RGB")
+    image.thumbnail((MAX_SIDE, MAX_SIDE))          # keeps memory low on the free cloud server
     full_image = image
 
     # ---------- crop tool ----------
@@ -863,6 +869,7 @@ if page.endswith("Diagnose"):
     # ---------- guard: is this actually a rice leaf? ----------
     checks = st.session_state.setdefault("leafchk", {})
     if key not in checks:
+        checks.clear()
         checks[key] = leaf_check(model, image, x)
     ok, why, chk = checks[key]
     if not ok and st.session_state.get("force_key") != key:
@@ -915,6 +922,7 @@ if page.endswith("Diagnose"):
                                  "latency": latency, "has_cam": cam is not None,
                                  "imgs": (base, over, heat), "uris": [to_uri(base), to_uri(over), to_uri(heat)]}
         st.session_state.chat = []          # new leaf -> fresh conversation
+        gc.collect()
         st.session_state.history.insert(0, {"Time": datetime.now().strftime("%H:%M:%S"), "File": fname,
                                             "Diagnosis": class_names[i1],
                                             "Confidence": f"{probs[i1]*100:.1f}%"})
