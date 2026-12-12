@@ -11,6 +11,9 @@ data_6class/
 *.pth
 !models/bd5_effb0_300_best.keras
 
+# Secrets (API keys)
+.streamlit/secrets.toml
+
 # Environments and caches
 *env/
 .venv/

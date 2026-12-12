@@ -13,6 +13,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 import base64
+import hashlib
 import io
 import json
 import time
@@ -23,6 +24,7 @@ import altair as alt
 import matplotlib.cm as cm
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 import tensorflow as tf
@@ -32,7 +34,8 @@ from PIL import Image, ImageOps
 # CONFIG
 # =====================================================================
 APP_NAME = "PadiScan AI"
-MODEL_PATH = "models/bd5_effb0_300_best.keras"
+ROOT = Path(__file__).resolve().parent.parent   # repo root, so paths work from any terminal folder
+MODEL_PATH = str(ROOT / "models" / "bd5_effb0_300_best.keras")
 CLASS_NAMES_PATH = "model/class_names.json"      # optional
 IMG_SIZE = 300
 LOW_CONF_THRESHOLD = 0.60
@@ -43,9 +46,20 @@ TEST_ACCURACY = 0.9379    # held-out test, 483 images
 MACRO_F1 = 0.9347
 CV_MEAN_ACC = 0.9294      # 5-fold group CV
 N_TRAIN_IMAGES = 2167
-CONFUSION_MATRIX_IMG = "results/confusion_matrix_test.png"
+CONFUSION_MATRIX_IMG = str(ROOT / "results" / "models" / "confusion_matrix.png")
 
 DEFAULT_CLASS_NAMES = ["Blast", "Narrow Brown Spot", "Normal Leaf", "Sheath Blight", "Tungro"]
+
+# --- "Not a rice leaf" guard -------------------------------------------
+# Built once by tools/build_ood_reference.py (class centroids of the model's own features).
+OOD_REFERENCE = str(ROOT / "models" / "ood_reference.npz")
+MIN_PLANT_RATIO = 0.008      # leaf-coloured pixel share below this -> not a leaf (all but 1 of 3,150 BD5 images pass)
+
+# --- Ask PadiScan (LLM assistant via Groq) -------------------------------
+# Key comes from .streamlit/secrets.toml (GROQ_API_KEY = "...") or the GROQ_API_KEY env var.
+# Models are tried in order; change them if Groq retires one (console.groq.com/docs/models).
+GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 DISEASE_INFO = {
     "Blast": {"icon": "🔥", "color": "#ff5d6c", "type": "Fungal", "severity": 3,
@@ -166,6 +180,18 @@ html, body, [class*="css"], .stMarkdown, button, input {font-family: 'Inter', sa
 .note {border-radius:14px; padding:.8rem 1rem; border:1px solid rgba(0,212,255,.35); background: rgba(0,212,255,.07); color:#a5f3fc;}
 .footer {text-align:center; color:#4b5d55; font-size:.8rem; margin-top: 2.4rem;}
 @keyframes rise {from {opacity:0; transform: translateY(18px);} to {opacity:1; transform:none;}}
+.reject {display:flex; gap:1rem; align-items:flex-start; padding:1.3rem 1.4rem; border-radius:20px; margin:.6rem 0 1rem;
+  background: linear-gradient(135deg, rgba(255,93,108,.16), rgba(255,255,255,.02)); border:1px solid rgba(255,93,108,.45);
+  animation: rise .5s ease both;}
+.reject .rj-ic {font-size:2rem;} .reject .rj-t {font-family:'Space Grotesk',Inter,sans-serif; font-size:1.35rem; font-weight:700; color:#fff;}
+.reject .rj-s {color:#f3c2c7; font-size:.93rem; margin-top:.2rem; line-height:1.5;}
+.ask-head {display:flex; gap:.9rem; align-items:center; margin:1.6rem 0 .8rem; padding:1rem 1.2rem; border-radius:20px;
+  background: linear-gradient(90deg, rgba(62,240,138,.14), rgba(0,212,255,.08)); border:1px solid rgba(62,240,138,.35);}
+.ask-ic {width:46px; height:46px; border-radius:14px; display:grid; place-items:center; font-size:1.4rem;
+  background: linear-gradient(135deg,#3ef08a,#00d4ff); box-shadow: 0 0 24px -4px #3ef08a;}
+.ask-t {font-family:'Space Grotesk',Inter,sans-serif; font-weight:700; font-size:1.2rem; color:#fff;}
+.ask-s {font-size:.82rem; color:#9fb3a8;}
+[data-testid="stChatMessage"] {background: rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07); border-radius:16px;}
 [data-testid="stMetric"] {background: rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07); border-radius:18px; padding: 1rem 1.2rem;}
 </style>
 """, unsafe_allow_html=True)
@@ -195,6 +221,123 @@ def predict(model, x):
     if p.min() < 0 or abs(p.sum() - 1) > 1e-3:
         p = tf.nn.softmax(p).numpy()
     return p
+
+
+# =====================================================================
+# "Not a rice leaf" guard
+#   1) colour check  — is there enough leaf-coloured (green/yellow/brown) tissue?
+#   2) feature check — is the photo close to what the model saw in training?
+#      (cosine distance of the model's penultimate features to the nearest class centroid)
+# =====================================================================
+def plant_ratio(img):
+    hsv = np.asarray(ImageOps.exif_transpose(img).convert("RGB").resize((128, 128)).convert("HSV"),
+                     dtype=np.float32)
+    h, s, v = hsv[..., 0] * (360 / 255), hsv[..., 1] / 255, hsv[..., 2] / 255
+    leafy = (h >= 15) & (h <= 170) & (s >= 0.18) & (v >= 0.15)
+    return float(leafy.mean())
+
+
+def extract_features(model, x):
+    """Output of the layer just before the classifier (pooled to a vector)."""
+    h = tf.convert_to_tensor(x)
+    layers = [l for l in model.layers if not isinstance(l, tf.keras.layers.InputLayer)]
+    for l in layers[:-1]:
+        h = l(h, training=False)
+    if len(h.shape) == 4:
+        h = tf.reduce_mean(h, axis=(1, 2))
+    f = h.numpy()[0].astype(np.float32)
+    return f / (np.linalg.norm(f) + 1e-8)
+
+
+@st.cache_resource
+def load_ood_reference(path):
+    p = Path(path)
+    if not p.exists():
+        return None
+    d = np.load(p)
+    return {"centroids": d["centroids"], "threshold": float(d["threshold"])}
+
+
+def leaf_check(model, img, x):
+    """Returns (ok, reason, details)."""
+    ratio = plant_ratio(img)
+    ref = load_ood_reference(OOD_REFERENCE)
+    dist = thr = None
+    if ref is not None:
+        f = extract_features(model, x)
+        dist = float(np.min(1 - ref["centroids"] @ f))
+        thr = ref["threshold"]
+    details = {"plant_ratio": ratio, "distance": dist, "threshold": thr}
+    if ratio < MIN_PLANT_RATIO:
+        return False, "Hardly any leaf-coloured tissue was found in this photo.", details
+    if dist is not None and dist > thr:
+        return False, "This image looks very different from the rice leaves the model was trained on.", details
+    return True, "", details
+
+
+# =====================================================================
+# Ask PadiScan — LLM assistant (Groq, OpenAI-compatible API)
+# =====================================================================
+def groq_key():
+    try:
+        k = st.secrets.get("GROQ_API_KEY")
+    except Exception:
+        k = None
+    return k or os.environ.get("GROQ_API_KEY")
+
+
+def assistant_system_prompt(name, conf, probs, order, class_names):
+    info = DISEASE_INFO.get(name, {})
+    ranking = ", ".join(f"{class_names[i]} {probs[i]*100:.1f}%" for i in order)
+    return f"""You are PadiScan Assistant, a friendly rice-crop advisor inside the {APP_NAME} app,
+helping Malaysian rice farmers and students.
+
+Current scan result from the CNN model (EfficientNetB0, ~94% test accuracy):
+- Diagnosis: {name} ({conf*100:.1f}% confidence)
+- All classes: {ranking}
+- Disease type: {info.get('type', '-')}; pathogen: {info.get('pathogen', '-')}
+- Symptoms: {info.get('symptoms', '-')}
+- App's recommended actions: {'; '.join(info.get('action', []))}
+
+Rules:
+- Reply in the same language the user writes in (Bahasa Melayu or English).
+- Be practical and concise: short paragraphs or up to 5 bullet points.
+- The diagnosis comes from an AI model and can be wrong. If confidence is below 70% or the top two
+  classes are close, say so and suggest checking more leaves.
+- For pesticides/fungicides, name active ingredients rather than brands, tell the user to follow the
+  product label and local guidance, and suggest contacting the Department of Agriculture (DOA/Jabatan
+  Pertanian) or MARDI extension officers for confirmation.
+- Only answer questions about rice farming, plant diseases and this app. Politely decline other topics.
+- Never invent statistics or claim certainty you do not have."""
+
+
+def groq_stream(messages):
+    """Yields text chunks from Groq; tries each model in GROQ_MODELS until one works."""
+    key = groq_key()
+    last_err = None
+    for m in GROQ_MODELS:
+        try:
+            r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {key}"},
+                              json={"model": m, "messages": messages, "temperature": 0.4,
+                                    "max_tokens": 600, "stream": True},
+                              stream=True, timeout=60)
+            if r.status_code != 200:
+                last_err = f"{m}: HTTP {r.status_code} {r.text[:200]}"
+                continue
+            r.encoding = "utf-8"            # Groq streams UTF-8; requests would guess Latin-1
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data.strip() == "[DONE]":
+                    return
+                delta = json.loads(data)["choices"][0].get("delta", {}).get("content")
+                if delta:
+                    yield delta
+            return
+        except requests.RequestException as e:
+            last_err = f"{m}: {e}"
+    yield f"⚠️ The assistant is unavailable right now ({last_err})."
 
 
 def _nested_base(model):
@@ -304,7 +447,7 @@ p{color:#b6cbbf;font-size:17px;max-width:620px;line-height:1.55}
     <p>Point your phone at a rice leaf. Our deep-learning model diagnoses the disease in under a second,
        shows <b style="color:#fff">exactly where it looked</b>, and tells farmers what to do next.</p>
     <div class="badges"><span class="b">⚡ EfficientNetB0</span><span class="b">🔬 Explainable AI</span>
-      <span class="b">🌾 Real field images</span><span class="b">🛡️ Leakage-safe evaluation</span></div>
+      <span class="b">🌾 Real field images</span><span class="b">💬 LLM assistant</span><span class="b">🛡️ Leakage-safe evaluation</span></div>
   </div>
   <div class="leaf"><div class="ring"></div><div class="ring r2"></div><div class="core">🌾</div></div>
 </div>
@@ -545,11 +688,11 @@ if page.endswith("Diagnose"):
     with tab_up:
         f = st.file_uploader("Drop a rice leaf image", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
         if f:
-            image, fname = Image.open(f), f.name
+            image, fname, raw = Image.open(f), f.name, f.getvalue()
     with tab_cam:
         shot = st.camera_input("Capture", label_visibility="collapsed")
         if shot:
-            image, fname = Image.open(shot), "camera.jpg"
+            image, fname, raw = Image.open(shot), "camera.jpg", shot.getvalue()
 
     if image is None:
         st.markdown("""<div class="feat">
@@ -557,34 +700,73 @@ if page.endswith("Diagnose"):
             <p>EfficientNetB0 classifies 5 rice leaf conditions in under a second, right in the field.</p></div>
           <div class="fc"><div class="ic">🔬</div><h4>See what the AI sees</h4>
             <p>Grad-CAM heatmaps reveal which lesions drove the decision — no black box.</p></div>
-          <div class="fc"><div class="ic">🧑‍🌾</div><h4>Actionable advice</h4>
-            <p>Every result comes with severity and step-by-step treatment for farmers.</p></div>
+          <div class="fc"><div class="ic">💬</div><h4>Ask the AI assistant</h4>
+            <p>Chat with an LLM advisor that knows your scan — in English or Bahasa Melayu.</p></div>
         </div>""", unsafe_allow_html=True)
         stat_tiles()
         st.stop()
 
-    with st.status("Running AI diagnosis…", expanded=True) as status:
-        st.write("🧼 Pre-processing image…")
-        x = prepare_image(image)
-        st.write("🧠 Extracting deep features (EfficientNetB0)…")
-        t0 = time.perf_counter()
-        probs = predict(model, x)
-        latency = (time.perf_counter() - t0) * 1000
-        order = np.argsort(probs)[::-1]
-        i1, i2 = int(order[0]), int(order[1])
-        name, conf = class_names[i1], float(probs[i1])
-        cam = None
-        if show_cam:
-            st.write("🔥 Generating Grad-CAM explanation…")
-            cam = make_gradcam(model, x, i1)
-        status.update(label=f"Diagnosis complete — {name}", state="complete", expanded=False)
+    key = hashlib.md5(raw).hexdigest()
+    x = prepare_image(image)
 
-    if cam is not None:
-        base, over, heat = heat_layers(image, cam)
-    else:
-        base = ImageOps.exif_transpose(image).convert("RGB").resize((520, 520))
-        over = heat = base
-    uris = [to_uri(base), to_uri(over), to_uri(heat)]
+    # ---------- guard: is this actually a rice leaf? ----------
+    checks = st.session_state.setdefault("leafchk", {})
+    if key not in checks:
+        checks[key] = leaf_check(model, image, x)
+    ok, why, chk = checks[key]
+    if not ok and st.session_state.get("force_key") != key:
+        st.markdown(f"""<div class="reject">
+          <div class="rj-ic">🚫</div>
+          <div><div class="rj-t">This doesn't look like a rice leaf</div>
+          <div class="rj-s">{why} PadiScan only recognises rice leaves, so a diagnosis here would be
+          meaningless. Try a close-up of a single rice leaf in natural light.</div></div></div>""",
+                    unsafe_allow_html=True)
+        l, r = st.columns([1, 2])
+        l.image(ImageOps.exif_transpose(image).convert("RGB"), use_container_width=True)
+        with r:
+            st.caption(f"Leaf-coloured pixels: {chk['plant_ratio']*100:.0f}%"
+                       + (f" · Feature distance: {chk['distance']:.3f} (limit {chk['threshold']:.3f})"
+                          if chk["distance"] is not None else ""))
+            if st.button("It is a rice leaf — analyse anyway"):
+                st.session_state.force_key = key
+                st.rerun()
+        st.stop()
+
+    # ---------- run the model once per image (chat reruns reuse this) ----------
+    if st.session_state.get("scan", {}).get("key") != key or st.session_state.scan.get("cam_on") != show_cam:
+        with st.status("Running AI diagnosis…", expanded=True) as status:
+            st.write("🧼 Pre-processing image…")
+            st.write("🌾 Verifying it is a rice leaf…")
+            st.write("🧠 Extracting deep features (EfficientNetB0)…")
+            t0 = time.perf_counter()
+            probs = predict(model, x)
+            latency = (time.perf_counter() - t0) * 1000
+            order = np.argsort(probs)[::-1]
+            i1 = int(order[0])
+            cam = None
+            if show_cam:
+                st.write("🔥 Generating Grad-CAM explanation…")
+                cam = make_gradcam(model, x, i1)
+            status.update(label=f"Diagnosis complete — {class_names[i1]}", state="complete", expanded=False)
+        if cam is not None:
+            base, over, heat = heat_layers(image, cam)
+        else:
+            base = ImageOps.exif_transpose(image).convert("RGB").resize((520, 520))
+            over = heat = base
+        st.session_state.scan = {"key": key, "cam_on": show_cam, "probs": probs, "order": order,
+                                 "latency": latency, "has_cam": cam is not None,
+                                 "imgs": (base, over, heat), "uris": [to_uri(base), to_uri(over), to_uri(heat)]}
+        st.session_state.chat = []          # new leaf -> fresh conversation
+        st.session_state.history.insert(0, {"Time": datetime.now().strftime("%H:%M:%S"), "File": fname,
+                                            "Diagnosis": class_names[i1],
+                                            "Confidence": f"{probs[i1]*100:.1f}%"})
+        st.session_state.history = st.session_state.history[:10]
+
+    sc = st.session_state.scan
+    probs, order, latency = sc["probs"], sc["order"], sc["latency"]
+    base, over, heat = sc["imgs"]
+    i1, i2 = int(order[0]), int(order[1])
+    name, conf = class_names[i1], float(probs[i1])
 
     if conf < threshold:
         alert = ('<div class="alert">⚠️ <b>Low confidence.</b> The photo may be blurry, show several '
@@ -595,11 +777,7 @@ if page.endswith("Diagnose"):
     else:
         alert = ""
 
-    render_result(name, conf, probs, order, class_names, uris, latency, alert, cam is not None)
-
-    st.session_state.history.insert(0, {"Time": datetime.now().strftime("%H:%M:%S"), "File": fname,
-                                        "Diagnosis": name, "Confidence": f"{conf*100:.1f}%"})
-    st.session_state.history = st.session_state.history[:10]
+    render_result(name, conf, probs, order, class_names, sc["uris"], latency, alert, sc["has_cam"])
 
     c1, c2, c3 = st.columns(3)
     report = (f"{APP_NAME} — Diagnosis Report\nDate: {datetime.now():%Y-%m-%d %H:%M}\nFile: {fname}\n\n"
@@ -609,7 +787,7 @@ if page.endswith("Diagnose"):
               + "\n".join(f"  - {a}" for a in DISEASE_INFO.get(name, {}).get("action", []))
               + "\n\nDecision-support only — confirm with an agricultural expert.\n")
     c1.download_button("📄  Download report", report, "padiscan_report.txt", use_container_width=True)
-    if cam is not None:
+    if sc["has_cam"]:
         pair = Image.new("RGB", (base.width * 2 + 16, base.height), (5, 8, 7))
         pair.paste(base, (0, 0)); pair.paste(over, (base.width + 16, 0))
         c2.download_button("🖼️  Download Grad-CAM", png_bytes(pair), "padiscan_gradcam.png",
@@ -617,6 +795,53 @@ if page.endswith("Diagnose"):
     if len(st.session_state.history) > 1:
         with c3.popover("🕘  Recent scans", use_container_width=True):
             st.dataframe(pd.DataFrame(st.session_state.history), hide_index=True)
+
+    # ---------- Ask PadiScan (LLM assistant) ----------
+    @st.fragment
+    def assistant():
+        st.markdown("""<div class="ask-head"><div class="ask-ic">💬</div><div>
+            <div class="ask-t">Ask PadiScan</div>
+            <div class="ask-s">AI assistant powered by a large language model · knows this scan result ·
+            English or Bahasa Melayu</div></div></div>""", unsafe_allow_html=True)
+        if not groq_key():
+            st.markdown('<div class="note">🔑 Add your Groq API key to <code>.streamlit/secrets.toml</code> '
+                        'as <code>GROQ_API_KEY = "gsk_..."</code> to switch on the assistant.</div>',
+                        unsafe_allow_html=True)
+            return
+        chat = st.session_state.setdefault("chat", [])
+        quick = [f"What should I do first about {name}?", "Will this spread to other plants?",
+                 "Boleh saya terangkan dalam Bahasa Melayu?", "How can I prevent it next season?"]
+        q = None
+        if not chat:
+            cols = st.columns(len(quick))
+            for c, txt in zip(cols, quick):
+                if c.button(txt, use_container_width=True, key=f"q_{txt}"):
+                    q = txt
+        for msg in chat:
+            with st.chat_message(msg["role"], avatar="🧑‍🌾" if msg["role"] == "user" else "🌾"):
+                st.markdown(msg["content"])
+        with st.form("ask", clear_on_submit=True, border=False):
+            a, b = st.columns([6, 1])
+            typed = a.text_input("Ask", placeholder="Ask anything about this leaf… / Tanya apa-apa…",
+                                 label_visibility="collapsed")
+            sent = b.form_submit_button("Send ➤", use_container_width=True)
+        if sent and typed.strip():
+            q = typed.strip()
+        if q:
+            chat.append({"role": "user", "content": q})
+            with st.chat_message("user", avatar="🧑‍🌾"):
+                st.markdown(q)
+            msgs = [{"role": "system", "content": assistant_system_prompt(name, conf, probs, order, class_names)}]
+            msgs += chat[-10:]
+            with st.chat_message("assistant", avatar="🌾"):
+                answer = st.write_stream(groq_stream(msgs))
+            chat.append({"role": "assistant", "content": answer})
+            st.rerun(scope="fragment")
+        if chat and st.button("🗑️  New conversation"):
+            st.session_state.chat = []
+            st.rerun(scope="fragment")
+
+    assistant()
 
 # =====================================================================
 # Field scan (batch)
@@ -632,13 +857,27 @@ elif page.endswith("Field scan"):
 
     rows, bar = [], st.progress(0.0, text="Scanning field…")
     for k, f in enumerate(files):
-        p = predict(model, prepare_image(Image.open(f)))
-        j = int(np.argmax(p))
-        rows.append({"File": f.name, "Diagnosis": class_names[j], "Confidence": float(p[j]),
-                     "Status": "⚠️ Review" if p[j] < threshold else "✅ OK"})
+        im = Image.open(f)
+        xb = prepare_image(im)
+        leaf_ok, _, _ = leaf_check(model, im, xb)
+        if not leaf_ok:
+            rows.append({"File": f.name, "Diagnosis": "Not a rice leaf", "Confidence": 0.0,
+                         "Status": "🚫 Skipped"})
+        else:
+            p = predict(model, xb)
+            j = int(np.argmax(p))
+            rows.append({"File": f.name, "Diagnosis": class_names[j], "Confidence": float(p[j]),
+                         "Status": "⚠️ Review" if p[j] < threshold else "✅ OK"})
         bar.progress((k + 1) / len(files), text=f"Scanning leaf {k+1}/{len(files)}")
     bar.empty()
-    df = pd.DataFrame(rows)
+    df_all = pd.DataFrame(rows)
+    n_skip = int((df_all["Diagnosis"] == "Not a rice leaf").sum())
+    df = df_all[df_all["Diagnosis"] != "Not a rice leaf"]
+    if n_skip:
+        st.markdown(f'<div class="note">🚫 {n_skip} image(s) skipped — they do not look like rice leaves.</div>',
+                    unsafe_allow_html=True)
+    if df.empty:
+        st.stop()
     sick = int((df["Diagnosis"] != "Normal Leaf").sum())
     rate = sick / len(df)
     health = "🟢 Healthy" if rate < .1 else "🟡 Watch" if rate < .3 else "🔴 Action needed"
@@ -667,10 +906,10 @@ elif page.endswith("Field scan"):
     r.altair_chart((bars + lbl).properties(height=300).configure(background="transparent")
                    .configure_view(stroke=None), use_container_width=True)
 
-    st.dataframe(df, hide_index=True, use_container_width=True,
+    st.dataframe(df_all, hide_index=True, use_container_width=True,
                  column_config={"Confidence": st.column_config.ProgressColumn(
                      "Confidence", min_value=0, max_value=1, format="%.2f")})
-    st.download_button("⬇️  Download field report (.csv)", df.to_csv(index=False), "padiscan_field.csv")
+    st.download_button("⬇️  Download field report (.csv)", df_all.to_csv(index=False), "padiscan_field.csv")
 
 # =====================================================================
 # Model insights

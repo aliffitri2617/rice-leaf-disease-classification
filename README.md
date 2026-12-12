@@ -35,15 +35,29 @@ The cross-validation result agrees closely with the test result (spread across f
 > The notebooks use the original project folder layout (`audit/`, `cv_effb0_300/`). Adjust `BASE` at the top of each notebook to your own data location.
 
 ## 🖥️ Demo app
-`app/app.py` is a Streamlit app (**PadiScan AI**). You upload a leaf photo and get:
-- the predicted disease, with a confidence score and a warning for low-confidence or close-call predictions
-- disease information: pathogen, symptoms and recommended actions
-- the model's test performance
+`app/app.py` is a Streamlit app (**PadiScan AI**). You upload a leaf photo (or use the camera) and get:
+- the predicted disease, with an animated confidence score and warnings for low-confidence or close-call predictions
+- a **Grad-CAM** heatmap showing which parts of the leaf drove the decision
+- severity, pathogen, symptoms and recommended actions
+- **"Not a rice leaf" guard**: photos that are not rice leaves are rejected instead of being given a fake diagnosis
+  (leaf-colour check + distance from the model's training features)
+- **Ask PadiScan**: an LLM assistant (Groq API) that knows the scan result and answers follow-up questions
+  in English or Bahasa Melayu
+- **Field scan**: batch analysis of many leaves with an infection summary and CSV export
 
 ```bash
 pip install -r requirements.txt
 streamlit run app/app.py        # run from the repo root
 ```
+
+**Optional setup**
+- *Assistant*: copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and add your Groq API key.
+- *"Not a rice leaf" feature check*: build the reference once (uses train/val only, never the test set):
+  `python tools/build_ood_reference.py --data-root <folder containing RiceLeafBD/>`
+  Without it, the app still runs the leaf-colour check.
+
+**Deploy (Streamlit Community Cloud)**: push this repo to GitHub → share.streamlit.io → *Create app* →
+main file `app/app.py`, Python 3.11 → add `GROQ_API_KEY` under *Advanced settings → Secrets*.
 
 ## 📁 Repository structure
 ```
@@ -51,10 +65,12 @@ streamlit run app/app.py        # run from the repo root
 │   ├── 01_data_audit_and_leakage_safe_split.ipynb
 │   └── 02_training_cv_and_test_evaluation.ipynb
 ├── app/app.py                         # Streamlit app
+├── tools/build_ood_reference.py       # builds the "not a rice leaf" reference
+├── .streamlit/                        # theme + secrets template
 ├── models/bd5_effb0_300_best.keras    # trained EfficientNetB0 model (38 MB)
 ├── data_splits/                       # train/val/test file lists with group IDs (leakage-safe split v3)
 ├── results/
-│   ├── confusion_matrix_test.png
+│   ├── models/confusion_matrix.png
 │   ├── test_classification_report.txt
 │   ├── test_predictions.csv           # per-image test predictions
 │   └── cv_5fold/                      # per-fold cross-validation metrics
@@ -68,7 +84,7 @@ streamlit run app/app.py        # run from the repo root
 > Islam, M. N., Habib, M. N. H., Hasan, S., & Mojumdar, M. U. (2026). *RiceLeafBD: A Field-Collected Rice Leaf Disease Dataset from Bangladesh.* Mendeley Data, V1. https://doi.org/10.17632/sjkptpgv79.1
 
 ## 🛠️ Tech stack
-Python · TensorFlow/Keras · EfficientNetB0 · NumPy · pandas · ImageHash · Streamlit · Altair
+Python · TensorFlow/Keras · EfficientNetB0 · NumPy · pandas · ImageHash · Streamlit · Altair · Groq API (LLM)
 
 ## 👤 Author
 **Muhammad Alif Fitri**, Mathematical Sciences (Pure Mathematics), Universiti Sains Malaysia
